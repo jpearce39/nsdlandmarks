@@ -466,7 +466,6 @@
 
   // ---------- overpass ----------
   const OVERPASS_ENDPOINT = '/api/overpass';
-  const ENDPOINT_TIMEOUT_MS = 22000;
   const WORKER_TIMEOUT_MS = 240000;
 
   function fetchWithTimeout(url, options, timeoutMs){
@@ -487,8 +486,7 @@
     return `[out:json][timeout:25];(${clauses});out center tags;`;
   }
 
-  async function runOverpass(query, onProgress){
-    if (onProgress) onProgress('Querying landmark data…');
+  async function runOverpassOnce(query){
     const res = await fetchWithTimeout(OVERPASS_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
@@ -496,11 +494,28 @@
     }, WORKER_TIMEOUT_MS);
     if (!res.ok){
       const error = await res.json().catch(() => ({}));
-      throw new Error(error.error || 'Landmark service returned status ' + res.status + '.');
+      const err = new Error(error.error || 'Landmark service returned status ' + res.status + '.');
+      err.retryable = res.status >= 500 || res.status === 429;
+      throw err;
     }
     const data = await res.json();
-    if (data.remark) throw new Error('Overpass returned incomplete results: ' + data.remark);
+    if (data.remark) {
+      const err = new Error('Overpass returned incomplete results: ' + data.remark);
+      err.retryable = true;
+      throw err;
+    }
     return data;
+  }
+
+  async function runOverpass(query, onProgress){
+    try {
+      return await runOverpassOnce(query);
+    } catch (err) {
+      if (!err.retryable && err.name !== 'TypeError') throw err;
+      if (onProgress) onProgress('Map data servers are busy, retrying…');
+      await new Promise(resolve => setTimeout(resolve, 4000));
+      return runOverpassOnce(query);
+    }
   }
 
   function tagToCategory(tags){
@@ -551,20 +566,29 @@
   }
 
   async function fetchLandmarks(lat, lon, activeCats, onProgress){
-    let radius = 3000;
-    const maxRadius = 20000;
+    const radii = [3000, 8000, 20000];
     let pois = [];
-    for (let attempt = 0; attempt < 5; attempt++){
+    let partial = false;
+    for (let i = 0; i < radii.length; i++){
+      const radius = radii[i];
       onProgress(`Searching within ${(radius/1000).toFixed(1)} km…`);
       const query = buildQuery(lat, lon, radius, activeCats);
-      const json = await runOverpass(query, onProgress);
+      let json;
+      try {
+        json = await runOverpass(query, onProgress);
+      } catch (err) {
+        // Keep what a smaller radius already found rather than failing the search.
+        if (i === 0) throw err;
+        console.warn('Wider search failed, showing partial results', err);
+        partial = true;
+        break;
+      }
       pois = elementsToPois(json.elements || [], { lat, lon });
       const counts = quadrantCounts(pois);
       const allSatisfied = counts.n >= 10 && counts.e >= 10 && counts.s >= 10 && counts.w >= 10;
-      if (allSatisfied || radius >= maxRadius) break;
-      radius = Math.min(radius * 2, maxRadius);
+      if (allSatisfied) break;
     }
-    return pois;
+    return { pois, partial };
   }
 
   // ---------- rendering ----------
@@ -687,7 +711,7 @@
       lastOrigin = origin;
       setStatus('Address found. Searching for landmarks…');
 
-      const pois = await fetchLandmarks(origin.lat, origin.lon, activeCats, setStatus);
+      const { pois, partial } = await fetchLandmarks(origin.lat, origin.lon, activeCats, setStatus);
       lastPois = pois;
 
       renderLists(pois);
@@ -696,7 +720,9 @@
       const counts = quadrantCounts(pois);
       const short = ['n','e','s','w'].filter(d => counts[d] < 10);
       const originLabel = origin.displayName.split(',').slice(0,3).join(',');
-      if (short.length){
+      if (partial && short.length){
+        setStatus(`Found: ${originLabel}. The map data servers are busy, so a wider search could not finish — some directions may be missing landmarks. Try again in a minute.`, true);
+      } else if (short.length){
         setStatus(`Found: ${originLabel}. Fewer than 10 named landmarks exist to the ${short.map(d=>({n:'north',e:'east',s:'south',w:'west'}[d])).join(', ')} within 20 km.`);
       } else {
         setStatus(`Found: ${originLabel}. Showing the 10 nearest named landmarks in each direction.`);

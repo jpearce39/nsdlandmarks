@@ -1,32 +1,22 @@
 const OVERPASS_ENDPOINTS = [
-  'https://overpass.kumi.systems/api/interpreter',
   'https://overpass-api.de/api/interpreter',
-  'https://overpass.private.coffee/api/interpreter'
+  'https://overpass.private.coffee/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter'
 ];
-const MIRROR_DELAY_MS = 2000;
-const DEFAULT_RETRY_DELAY_MS = 5000;
-const MIN_RETRY_DELAY_MS = 1000;
-const MAX_RETRY_DELAY_MS = 30000;
+// If a mirror has not answered within this time, start the next one in parallel
+// (the slow one keeps running; whichever returns a good answer first wins).
+const HEDGE_DELAY_MS = 8000;
+// Slightly longer than the [timeout:25] given to Overpass in the query.
+const UPSTREAM_TIMEOUT_MS = 30000;
+// One extra pass over all mirrors after a short pause if every mirror failed.
+const SECOND_PASS_DELAY_MS = 3000;
+const USER_AGENT = 'nsdlandmarks/1.0 (+https://nsdlandmarks.jack-e-pearce-39.workers.dev)';
 const ALLOWED_TAGS = {
   amenity: ['school', 'place_of_worship'],
   railway: ['station'],
   shop: ['mall', 'supermarket', 'department_store'],
   leisure: ['park']
 };
-
-function getRetryDelay(response) {
-  const retryAfter = response.headers.get('Retry-After');
-  if (retryAfter == null) return DEFAULT_RETRY_DELAY_MS;
-
-  const value = retryAfter.trim();
-  const seconds = Number(value);
-  const delayMs = value && Number.isFinite(seconds)
-    ? seconds * 1000
-    : Date.parse(value) - Date.now();
-  if (!Number.isFinite(delayMs)) return DEFAULT_RETRY_DELAY_MS;
-  if (delayMs > MAX_RETRY_DELAY_MS) return null;
-  return Math.max(delayMs, MIN_RETRY_DELAY_MS);
-}
 
 function isAllowedQuery(query) {
   const prefix = '[out:json][timeout:25];(';
@@ -45,6 +35,84 @@ function isAllowedQuery(query) {
     Math.abs(Number(lat)) <= 90 &&
     Math.abs(Number(lon)) <= 180
   );
+}
+
+// Overpass reports query timeouts / memory errors as HTTP 200 with a "remark"
+// field after the elements array. Only look at the tail so we never parse the
+// whole (possibly multi-MB) body, which keeps Worker CPU time low.
+function hasRuntimeRemark(buffer) {
+  const tail = new TextDecoder().decode(new Uint8Array(buffer, Math.max(0, buffer.byteLength - 2048)));
+  return /"remark"\s*:/.test(tail);
+}
+
+async function queryMirror(endpoint, query, signal) {
+  const hostname = new URL(endpoint).hostname;
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        'User-Agent': USER_AGENT
+      },
+      body: new URLSearchParams({ data: query }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)])
+    });
+  } catch (error) {
+    const reason = error && error.name === 'TimeoutError' ? 'timed out' : (error && error.message) || 'request failed';
+    throw new Error(`${hostname} ${reason}`);
+  }
+  if (!response.ok) {
+    response.body?.cancel();
+    throw new Error(`${hostname} returned status ${response.status}`);
+  }
+  const buffer = await response.arrayBuffer();
+  if (hasRuntimeRemark(buffer)) throw new Error(`${hostname} ran out of time on the query`);
+  return buffer;
+}
+
+// Start with the first mirror; start the next one early if the current one
+// fails or is slow. Resolve with the first good answer.
+function hedgedQuery(query) {
+  return new Promise((resolve, reject) => {
+    const controller = new AbortController();
+    const errors = [];
+    let next = 0;
+    let pending = 0;
+    let settled = false;
+    let hedgeTimer = null;
+
+    const launch = () => {
+      if (settled || next >= OVERPASS_ENDPOINTS.length) return;
+      const endpoint = OVERPASS_ENDPOINTS[next++];
+      pending++;
+      clearTimeout(hedgeTimer);
+      hedgeTimer = setTimeout(launch, HEDGE_DELAY_MS);
+      queryMirror(endpoint, query, controller.signal).then(
+        buffer => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(hedgeTimer);
+          controller.abort();
+          resolve(buffer);
+        },
+        error => {
+          pending--;
+          if (settled) return;
+          errors.push(error.message);
+          if (next < OVERPASS_ENDPOINTS.length) {
+            launch();
+          } else if (pending === 0) {
+            settled = true;
+            clearTimeout(hedgeTimer);
+            reject(new Error(errors.join('; ')));
+          }
+        }
+      );
+    };
+    launch();
+  });
 }
 
 export default {
@@ -66,49 +134,24 @@ export default {
       return Response.json({ error: 'Invalid Overpass query.' }, { status: 400 });
     }
 
-    const endpointErrors = new Map();
-    for (const [endpointIndex, endpoint] of OVERPASS_ENDPOINTS.entries()) {
-      if (endpointIndex > 0) {
-        await new Promise(resolve => setTimeout(resolve, MIRROR_DELAY_MS));
-      }
-      const hostname = new URL(endpoint).hostname;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const response = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-              Accept: 'application/json',
-              'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
-            },
-            body: new URLSearchParams({ data: query }),
-            signal: AbortSignal.timeout(20000)
-          });
-          if (!response.ok) {
-            endpointErrors.set(hostname, `${hostname} returned status ${response.status}`);
-            if (response.status !== 429 || attempt > 0) break;
-
-            const retryDelayMs = getRetryDelay(response);
-            if (retryDelayMs == null) break;
-
-            await new Promise(resolve => setTimeout(resolve, retryDelayMs));
-            continue;
-          }
-          return new Response(response.body, {
-            headers: { 'Content-Type': 'application/json; charset=utf-8' }
-          });
-        } catch (error) {
-          const message = error instanceof Error ? error.message : 'Upstream request failed';
-          endpointErrors.set(hostname, `${hostname}: ${message}`);
-          break;
-        }
+    let buffer;
+    try {
+      buffer = await hedgedQuery(query);
+    } catch (firstError) {
+      await new Promise(resolve => setTimeout(resolve, SECOND_PASS_DELAY_MS));
+      try {
+        buffer = await hedgedQuery(query);
+      } catch (secondError) {
+        console.error('Overpass failed', firstError.message, '|', secondError.message);
+        return Response.json(
+          { error: `The map data servers are busy (${secondError.message}). Please try again in a minute.` },
+          { status: 502 }
+        );
       }
     }
 
-    return Response.json(
-      {
-        error: `${endpointErrors.size ? [...endpointErrors.values()].join('; ') : 'All Overpass mirrors failed'}. Please try again in a moment.`
-      },
-      { status: 502 }
-    );
+    return new Response(buffer, {
+      headers: { 'Content-Type': 'application/json; charset=utf-8' }
+    });
   }
 };
