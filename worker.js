@@ -37,12 +37,16 @@ function isAllowedQuery(query) {
   );
 }
 
-// Overpass reports query timeouts / memory errors as HTTP 200 with a "remark"
-// field after the elements array. Only look at the tail so we never parse the
-// whole (possibly multi-MB) body, which keeps Worker CPU time low.
-function hasRuntimeRemark(buffer) {
+// Overpass can answer HTTP 200 and still have failed: a broken mirror sends an
+// HTML error page, and a query timeout comes back as JSON with a "remark"
+// after the elements array. Only look at the head and tail so we never parse
+// the whole (possibly multi-MB) body, which keeps Worker CPU time low.
+function badResponseReason(buffer) {
+  const head = new TextDecoder().decode(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 64))).trimStart();
+  if (!head.startsWith('{')) return 'sent an error page instead of data';
   const tail = new TextDecoder().decode(new Uint8Array(buffer, Math.max(0, buffer.byteLength - 2048)));
-  return /"remark"\s*:/.test(tail);
+  if (/"remark"\s*:/.test(tail)) return 'ran out of time on the query';
+  return null;
 }
 
 async function queryMirror(endpoint, query, signal) {
@@ -68,7 +72,8 @@ async function queryMirror(endpoint, query, signal) {
     throw new Error(`${hostname} returned status ${response.status}`);
   }
   const buffer = await response.arrayBuffer();
-  if (hasRuntimeRemark(buffer)) throw new Error(`${hostname} ran out of time on the query`);
+  const reason = badResponseReason(buffer);
+  if (reason) throw new Error(`${hostname} ${reason}`);
   return buffer;
 }
 
