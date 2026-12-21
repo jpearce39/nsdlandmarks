@@ -474,16 +474,27 @@
     return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
   }
 
+  // A bounding box is far cheaper for Overpass than several around: filters.
+  // Results outside the circle are dropped afterwards in fetchLandmarks.
   function buildQuery(lat, lon, radiusM, activeCats){
-    const tags = new Set();
+    const valuesByKey = new Map();
     activeCats.forEach(catKey => {
-      CATS[catKey].query.forEach(tag => tags.add(tag));
+      CATS[catKey].query.forEach(tag => {
+        const [k, v] = tag.split('=');
+        if (!valuesByKey.has(k)) valuesByKey.set(k, new Set());
+        valuesByKey.get(k).add(v);
+      });
     });
-    const clauses = [...tags].map(tag => {
-      const [k, v] = tag.split('=');
-      return `nwr["${k}"="${v}"]["name"](around:${radiusM},${lat},${lon});`;
+    const clauses = [...valuesByKey].map(([k, values]) => {
+      const list = [...values];
+      return list.length === 1
+        ? `nwr["${k}"="${list[0]}"]["name"];`
+        : `nwr["${k}"~"^(${list.join('|')})$"]["name"];`;
     }).join('');
-    return `[out:json][timeout:25];(${clauses});out center tags;`;
+    const dLat = radiusM / 111320;
+    const dLon = radiusM / (111320 * Math.cos(lat * Math.PI / 180));
+    const bbox = [lat - dLat, lon - dLon, lat + dLat, lon + dLon].map(n => n.toFixed(5)).join(',');
+    return `[out:json][timeout:60][bbox:${bbox}];(${clauses});out center tags;`;
   }
 
   async function runOverpassOnce(query){
@@ -583,7 +594,7 @@
         partial = true;
         break;
       }
-      pois = elementsToPois(json.elements || [], { lat, lon });
+      pois = elementsToPois(json.elements || [], { lat, lon }).filter(p => p.distanceKm <= radius / 1000);
       const counts = quadrantCounts(pois);
       const allSatisfied = counts.n >= 10 && counts.e >= 10 && counts.s >= 10 && counts.w >= 10;
       if (allSatisfied) break;

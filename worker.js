@@ -1,15 +1,18 @@
 const OVERPASS_ENDPOINTS = [
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
   'https://overpass-api.de/api/interpreter',
   'https://overpass.private.coffee/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter'
 ];
 // If a mirror has not answered within this time, start the next one in parallel
 // (the slow one keeps running; whichever returns a good answer first wins).
-const HEDGE_DELAY_MS = 8000;
-// Slightly longer than the [timeout:25] given to Overpass in the query.
-const UPSTREAM_TIMEOUT_MS = 30000;
-// One extra pass over all mirrors after a short pause if every mirror failed.
-const SECOND_PASS_DELAY_MS = 3000;
+const HEDGE_DELAY_MS = 10000;
+// Slightly longer than the [timeout:60] given to Overpass in the query.
+const UPSTREAM_TIMEOUT_MS = 65000;
+// Largest bounding box accepted, in degrees (a 20 km radius is ~0.36 deg of
+// latitude; longitude spans grow towards the poles).
+const MAX_LAT_SPAN = 0.4;
+const MAX_LON_SPAN = 2;
 const USER_AGENT = 'nsdlandmarks/1.0 (+https://nsdlandmarks.jack-e-pearce-39.workers.dev)';
 const ALLOWED_TAGS = {
   amenity: ['school', 'place_of_worship'],
@@ -19,21 +22,25 @@ const ALLOWED_TAGS = {
 };
 
 function isAllowedQuery(query) {
-  const prefix = '[out:json][timeout:25];(';
+  const head = query.match(
+    /^\[out:json\]\[timeout:60\]\[bbox:(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\];\(/
+  );
   const suffix = ');out center tags;';
-  if (!query.startsWith(prefix) || !query.endsWith(suffix)) return false;
+  if (!head || !query.endsWith(suffix)) return false;
 
-  const clausesText = query.slice(prefix.length, -suffix.length);
+  const [south, west, north, east] = head.slice(1).map(Number);
+  if (!(south < north && west < east)) return false;
+  if (Math.abs(south) > 90 || Math.abs(north) > 90 || Math.abs(west) > 180 || Math.abs(east) > 180) return false;
+  if (north - south > MAX_LAT_SPAN || east - west > MAX_LON_SPAN) return false;
+
+  const clausesText = query.slice(head[0].length, -suffix.length);
   const clauses = [...clausesText.matchAll(
-    /nwr\["(amenity|railway|shop|leisure)"="([a-z_]+)"\]\["name"\]\(around:(\d+),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\);/g
+    /nwr\["(amenity|railway|shop|leisure)"(?:="([a-z_]+)"|~"\^\(([a-z_|]+)\)\$")\]\["name"\];/g
   )];
   if (!clauses.length || clauses.map(match => match[0]).join('') !== clausesText) return false;
 
-  return clauses.every(([, key, value, radius, lat, lon]) =>
-    ALLOWED_TAGS[key].includes(value) &&
-    Number(radius) <= 20000 &&
-    Math.abs(Number(lat)) <= 90 &&
-    Math.abs(Number(lon)) <= 180
+  return clauses.every(([, key, single, alternatives]) =>
+    (single ? [single] : alternatives.split('|')).every(value => ALLOWED_TAGS[key].includes(value))
   );
 }
 
@@ -142,17 +149,12 @@ export default {
     let buffer;
     try {
       buffer = await hedgedQuery(query);
-    } catch (firstError) {
-      await new Promise(resolve => setTimeout(resolve, SECOND_PASS_DELAY_MS));
-      try {
-        buffer = await hedgedQuery(query);
-      } catch (secondError) {
-        console.error('Overpass failed', firstError.message, '|', secondError.message);
-        return Response.json(
-          { error: `The map data servers are busy (${secondError.message}). Please try again in a minute.` },
-          { status: 502 }
-        );
-      }
+    } catch (error) {
+      console.error('Overpass failed', error.message);
+      return Response.json(
+        { error: `The map data servers are busy (${error.message}). Please try again in a minute.` },
+        { status: 502 }
+      );
     }
 
     return new Response(buffer, {

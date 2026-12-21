@@ -5,4 +5,6 @@ The page uses a Cloudflare Worker endpoint at `/api/overpass` to query OpenStree
 
 Serving `index.html` as a plain static file (including with `python3 -m http.server`) does not provide the Overpass proxy. Use the deployed Cloudflare Worker for searches.
 
-The Worker tries Overpass mirrors in turn, starting the next mirror early if one is slow, rate-limited (429) or returns an incomplete result, and makes one more pass if all fail. The page searches at 3, 8 and 20 km, retries a failed request once, and keeps results from a smaller radius if a wider search fails.
+The page asks Overpass for a bounding box around the address (much cheaper than radius filters) and drops anything outside the search circle itself. It searches at 3, 8 and 20 km, retries a failed request once, and keeps results from a smaller radius if a wider search fails.
+
+The Worker tries Overpass mirrors in turn (maps.mail.ru first, then overpass-api.de, overpass.private.coffee and overpass.kumi.systems). It starts the next mirror early when one is slow, and treats a 429, an error page or a timed-out query as a failure.
